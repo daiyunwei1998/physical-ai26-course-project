@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import random
 
 import torch
 from isaaclab.utils.math import (
@@ -46,6 +48,16 @@ _RELEASE_Z_OFFSET = 0.09
 _GRIPPER_DOWN_ROLL_W = math.pi
 _GRIPPER_DOWN_PITCH_W = 0.0
 _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
+
+# Round-1 diversity (enabled with CP_DIVERSE=1; default off keeps the course behaviour).
+_DIVERSE = os.environ.get("CP_DIVERSE", "0") == "1"
+_DIV_YAW_RANGE = (-0.4, 0.4)          # gripper yaw offset (rad); default (-0.15, 0.15)
+_DIV_HOVER_JITTER = 0.03              # +- m on hover height
+_DIV_APPROACH_JITTER = 0.01           # +- m on pre-grasp height
+_DIV_LIFT_JITTER = 0.04               # +- m on lift / carry height
+_DIV_RELEASE_JITTER = 0.005           # +- m on release height (kept small: success needs 8-10 cm stack)
+_DIV_SPEED_SCALE = (0.8, 1.25)        # per-episode speed factor (step size up, phase length down)
+_DIV_VIA_LATERAL = 0.06               # +- m lateral bump of the carry path (phase 4)
 
 _SUCCESS_X_RANGE = (-0.05, 0.05)
 _SUCCESS_Y_RANGE = (-0.05, 0.05)
@@ -128,7 +140,7 @@ class CupStackingStateMachine(StateMachineBase):
         self._gripper_down_yaw_w: torch.Tensor | None = None
         self._gripper_down_yaw_offset_w: torch.Tensor | None = None
         self._event: int = 0
-        self._events_dt = [
+        self._base_events_dt = [
             160,  # Phase 0: Move above the blue cup
             80,  # Phase 1: Approach down to the blue cup
             20,  # Phase 2: Close gripper to grasp
@@ -137,6 +149,10 @@ class CupStackingStateMachine(StateMachineBase):
             40,  # Phase 5: Lower/place and release
             80,  # Phase 6: Move up and away
         ]
+        self._events_dt = list(self._base_events_dt)
+        self._speed = 1.0
+        self._z_jit: dict[str, torch.Tensor] | None = None
+        self._via_offset: torch.Tensor | None = None
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -227,9 +243,24 @@ class CupStackingStateMachine(StateMachineBase):
 
         return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
 
+    def _jit(self, key: str, num_envs: int, device) -> torch.Tensor:
+        if not _DIVERSE:
+            return torch.zeros(num_envs, device=device)
+        if self._z_jit is None or self._z_jit["hover"].shape[0] != num_envs:
+            def u(a):
+                return torch.empty(num_envs, device=device).uniform_(-a, a)
+            self._z_jit = {
+                "hover": u(_DIV_HOVER_JITTER), "approach": u(_DIV_APPROACH_JITTER),
+                "lift": u(_DIV_LIFT_JITTER), "release": u(_DIV_RELEASE_JITTER),
+            }
+            ang = torch.empty(num_envs, device=device).uniform_(0, 2 * math.pi)
+            mag = torch.empty(num_envs, device=device).uniform_(0, _DIV_VIA_LATERAL)
+            self._via_offset = torch.stack([mag * torch.cos(ang), mag * torch.sin(ang)], dim=-1)
+        return self._z_jit[key]
+
     def _phase_move_above_target(self, blue_cup_pos_w, num_envs, device):
         target_pos_w = blue_cup_pos_w.clone()
-        target_pos_w[:, 2] += _HOVER_Z_OFFSET
+        target_pos_w[:, 2] += _HOVER_Z_OFFSET + self._jit("hover", num_envs, device)
         if self._initial_ee_pos_w is not None:
             denom = max(self._events_dt[0] - 1, 1)
             alpha = min(self._step_count / denom, 1.0)
@@ -238,7 +269,7 @@ class CupStackingStateMachine(StateMachineBase):
 
     def _phase_approach_blue(self, blue_cup_pos_w, num_envs, device):
         target_pos_w = blue_cup_pos_w.clone()
-        target_pos_w[:, 2] += _GRASP_Z_OFFSET
+        target_pos_w[:, 2] += _GRASP_Z_OFFSET + self._jit("approach", num_envs, device)
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
 
     def _phase_grasp_blue(self, blue_cup_pos_w, num_envs, device):
@@ -247,24 +278,27 @@ class CupStackingStateMachine(StateMachineBase):
 
     def _phase_lift_blue(self, blue_cup_pos_w, num_envs, device):
         target_pos_w = blue_cup_pos_w.clone()
-        target_pos_w[:, 2] += _LIFT_Z_OFFSET
+        target_pos_w[:, 2] += _LIFT_Z_OFFSET + self._jit("lift", num_envs, device)
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
     def _phase_move_above_pink(self, pink_cup_pos_w, num_envs, device):
         target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _LIFT_Z_OFFSET
-        #target_pos_w[:, 1] += 0.01 # +y 1cm
+        target_pos_w[:, 2] += _LIFT_Z_OFFSET + self._jit("lift", num_envs, device)
+        if _DIVERSE and self._via_offset is not None:
+            # Curved carry: lateral bump that peaks mid-phase and vanishes at the end.
+            denom = max(self._events_dt[4] - 1, 1)
+            bump = math.sin(math.pi * min(self._step_count / denom, 1.0)) * (1.0 - min(self._step_count / denom, 1.0) ** 4)
+            target_pos_w[:, :2] += bump * self._via_offset.to(target_pos_w.dtype)
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
     def _phase_lower_to_release(self, pink_cup_pos_w, num_envs, device):
         target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _RELEASE_Z_OFFSET
-        #target_pos_w[:, 1] += 0.01 # +y 1cm
+        target_pos_w[:, 2] += _RELEASE_Z_OFFSET + self._jit("release", num_envs, device)
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
     def _phase_lift_away(self, pink_cup_pos_w, num_envs, device):
         target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _LIFT_Z_OFFSET
+        target_pos_w[:, 2] += _LIFT_Z_OFFSET + self._jit("lift", num_envs, device)
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
 
     def advance(self) -> None:
@@ -294,6 +328,18 @@ class CupStackingStateMachine(StateMachineBase):
         self._pink_retreat_target_w = None
         self._gripper_down_yaw_w = None
         self._gripper_down_yaw_offset_w = None
+        self._z_jit = None
+        self._via_offset = None
+        if _DIVERSE:
+            self._speed = random.uniform(*_DIV_SPEED_SCALE)
+            # Grasp (phase 2) keeps its full length so the fingers always close.
+            self._events_dt = [
+                dt if i == 2 else max(int(round(dt / self._speed)), 10)
+                for i, dt in enumerate(self._base_events_dt)
+            ]
+        else:
+            self._speed = 1.0
+            self._events_dt = list(self._base_events_dt)
 
     # ------------------------------------------------------------------
     def _ee_pos_w(self, robot) -> torch.Tensor:
@@ -318,7 +364,7 @@ class CupStackingStateMachine(StateMachineBase):
 
         target_pos_root = quat_apply(root_quat_inv, target_pos_w - root_pos_w)
         ee_pos_root = quat_apply(root_quat_inv, self._ee_pos_w(robot) - root_pos_w)
-        delta_pos_root = _clamp_delta(target_pos_root - ee_pos_root)
+        delta_pos_root = _clamp_delta(target_pos_root - ee_pos_root, _MAX_CARTESIAN_DELTA * self._speed)
 
         delta_quat_w = _shortest_quat(quat_mul(target_quat_w, quat_inv(self._ee_quat_w(robot))))
         delta_rot_w = axis_angle_from_quat(delta_quat_w)
@@ -374,8 +420,8 @@ class CupStackingStateMachine(StateMachineBase):
         if self._gripper_down_yaw_w is None or self._gripper_down_yaw_w.shape[0] != num_envs:
             base_yaw = self._current_hand_heading_yaw_w(robot).to(device=device, dtype=dtype)
             self._gripper_down_yaw_offset_w = torch.empty(num_envs, device=device, dtype=dtype).uniform_(
-                _GRIPPER_DOWN_YAW_OFFSET_RANGE[0],
-                _GRIPPER_DOWN_YAW_OFFSET_RANGE[1],
+                (_DIV_YAW_RANGE if _DIVERSE else _GRIPPER_DOWN_YAW_OFFSET_RANGE)[0],
+                (_DIV_YAW_RANGE if _DIVERSE else _GRIPPER_DOWN_YAW_OFFSET_RANGE)[1],
             )
             self._gripper_down_yaw_w = (base_yaw + self._gripper_down_yaw_offset_w).clone()
 
