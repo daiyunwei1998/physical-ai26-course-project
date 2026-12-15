@@ -1,4 +1,5 @@
 import math
+import os
 
 import isaaclab.sim as sim_utils
 import torch
@@ -29,6 +30,18 @@ from simulator.tasks.template.single_arm_franka_cfg import (
 KITCHEN_OBJECTS_ROOT = ASSETS_ROOT / "scenes" / "kitchen" / "objects"
 
 
+# Round 0 baseline: CP_BASELINE=1 restores the course's original collection ranges (commit 60e3e6e).
+# Default (unset) is round 1 "A": ranges widened to cover the eval ranges.
+_BASELINE = os.environ.get("CP_BASELINE", "0") == "1"
+_BLUE_INIT = (8.95, 6.52, 1.0) if _BASELINE else (8.90, 6.48, 1.0)
+_PINK_INIT = (9.07, 6.43, 1.0) if _BASELINE else (9.10, 6.48, 1.0)
+_BLUE_XY = (-0.05, 0.05) if _BASELINE else (-0.11, 0.11)  # eval is +-0.10
+_PINK_XY = (0.02, 0.05) if _BASELINE else (-0.11, 0.11)
+_INTENSITY = (4500.0, 5500.0) if _BASELINE else (2000.0, 8500.0)  # eval 2500-8000
+_COLOR_TEMP = (5300.0, 5900.0) if _BASELINE else (2800.0, 6800.0)  # eval 3000-6500 K
+_REF_WEIGHTS = {"name": 0.99, "color": 0.01} if _BASELINE else {"name": 0.5, "color": 0.5}
+
+
 @configclass
 class CupStackingSceneCfg(SingleArmFrankaTaskSceneCfg):
     """Scene configuration for the custom task."""
@@ -44,7 +57,7 @@ class CupStackingSceneCfg(SingleArmFrankaTaskSceneCfg):
             usd_path=str(KITCHEN_OBJECTS_ROOT / "BlueCup" / "BlueCup.usd"),
             mass_props=MassPropertiesCfg(mass=0.1),
         ),
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(8.90, 6.48, 1.0), rot=(1.0, 0.0, 0.0, 0.0)),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=_BLUE_INIT, rot=(1.0, 0.0, 0.0, 0.0)),
     )
 
     pink_cup: RigidObjectCfg = RigidObjectCfg(
@@ -53,7 +66,7 @@ class CupStackingSceneCfg(SingleArmFrankaTaskSceneCfg):
             usd_path=str(KITCHEN_OBJECTS_ROOT / "PinkCup" / "PinkCup.usd"),
             mass_props=MassPropertiesCfg(mass=0.1),
         ),
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(9.10, 6.48, 1.0), rot=(1.0, 0.0, 0.0, 0.0)),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=_PINK_INIT, rot=(1.0, 0.0, 0.0, 0.0)),
     )
 
 
@@ -108,7 +121,7 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
         "blue_cup": {"name": "blue cup", "color": "blue object"},
         "pink_cup": {"name": "pink cup", "color": "pink object"},
     }
-    reference_weights: dict[str, float] = {"name": 0.5, "color": 0.5}
+    reference_weights: dict[str, float] = _REF_WEIGHTS
     task_description_template: str = "pick up the {blue_cup} and place it on the {pink_cup}."
 
     def __post_init__(self) -> None:
@@ -157,13 +170,13 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
                 randomize_objects_apart(
                     pose_ranges={
                         "blue_cup": {
-                            "x": (-0.11, 0.11),  # round 1: eval is +-0.10
-                            "y": (-0.11, 0.11),
+                            "x": _BLUE_XY,
+                            "y": _BLUE_XY,
                             "z": (0.0, 0.0),
                         },
                         "pink_cup": {
-                            "x": (-0.11, 0.11),
-                            "y": (-0.11, 0.11),
+                            "x": _PINK_XY,
+                            "y": _PINK_XY,
                             "z": (0.0, 0.0),
                         },
                     },
@@ -173,10 +186,10 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
                 # should cover; the evaluation files use intensity 2500-8000 and 3000-6500 K.
                 randomize_light_conditions(
                     "rect_light",
-                    intensity_range=(2000.0, 8500.0),
+                    intensity_range=_INTENSITY,
                     color_variation=0.0,
                     textures=[],
-                    color_temperature_range=(2800.0, 6800.0),
+                    color_temperature_range=_COLOR_TEMP,
                 ),
                 choose_object_reference_forms(self.reference_weights),
             ],

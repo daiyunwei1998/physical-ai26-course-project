@@ -51,13 +51,19 @@ _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
 
 # Round-1 diversity (enabled with CP_DIVERSE=1; default off keeps the course behaviour).
 _DIVERSE = os.environ.get("CP_DIVERSE", "0") == "1"
-_DIV_YAW_RANGE = (-0.4, 0.4)          # gripper yaw offset (rad); default (-0.15, 0.15)
-_DIV_HOVER_JITTER = 0.03              # +- m on hover height
-_DIV_APPROACH_JITTER = 0.01           # +- m on pre-grasp height
-_DIV_LIFT_JITTER = 0.04               # +- m on lift / carry height
-_DIV_RELEASE_JITTER = 0.005           # +- m on release height (kept small: success needs 8-10 cm stack)
-_DIV_SPEED_SCALE = (0.8, 1.25)        # per-episode speed factor (step size up, phase length down)
-_DIV_VIA_LATERAL = 0.06               # +- m lateral bump of the carry path (phase 4)
+def _env_f(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
+
+
+# Each knob can be overridden with an env var (used for the round-1 ablation).
+_y = _env_f("CP_DIV_YAW", 0.4)
+_DIV_YAW_RANGE = (-_y, _y)                                    # gripper yaw offset (rad); default (-0.15, 0.15)
+_DIV_HOVER_JITTER = _env_f("CP_DIV_HOVER", 0.03)              # +- m on hover height
+_DIV_APPROACH_JITTER = _env_f("CP_DIV_APPROACH", 0.01)        # +- m on pre-grasp height
+_DIV_LIFT_JITTER = _env_f("CP_DIV_LIFT", 0.04)                # +- m on lift / carry height
+_DIV_RELEASE_JITTER = _env_f("CP_DIV_RELEASE", 0.005)         # +- m on release height (success needs 8-10 cm stack)
+_DIV_SPEED_SCALE = (_env_f("CP_DIV_SPEED_MIN", 0.8), _env_f("CP_DIV_SPEED_MAX", 1.25))  # per-episode speed factor
+_DIV_VIA_LATERAL = _env_f("CP_DIV_VIA", 0.06)                 # +- m lateral bump of the carry path (phase 4)
 
 _SUCCESS_X_RANGE = (-0.05, 0.05)
 _SUCCESS_Y_RANGE = (-0.05, 0.05)
@@ -202,6 +208,10 @@ class CupStackingStateMachine(StateMachineBase):
         done = torch.logical_and(done, blue_cup_pos[:, 0] > pink_cup_pos[:, 0] + _SUCCESS_X_RANGE[0])
         done = torch.logical_and(done, blue_cup_pos[:, 1] < pink_cup_pos[:, 1] + _SUCCESS_Y_RANGE[1])
         done = torch.logical_and(done, blue_cup_pos[:, 1] > pink_cup_pos[:, 1] + _SUCCESS_Y_RANGE[0])
+        if os.environ.get("CP_DEBUG") == "1":
+            d = (blue_cup_pos - pink_cup_pos).tolist()
+            print("[CP_DEBUG] blue-pink dxyz=" + " | ".join(f"{a:+.3f},{b:+.3f},{c:+.3f}" for a, b, c in d)
+                  + f" speed={self._speed:.2f}", flush=True)
         return done
 
     def check_success(self, env) -> bool:
